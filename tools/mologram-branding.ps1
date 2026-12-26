@@ -27,7 +27,7 @@ function Write-Utf8([string]$p, [string]$t) {
 
 function Set-BrandingVar([ref]$text, [string]$name, [string]$value) {
     $pattern = '(?m)^(\s*set\(' + [regex]::Escape($name) + '\s+)".*?("\s*\))'
-    $replacement = ('${1}"' + $value + '"${2}')
+    $replacement = ('${1}"' + $value + '${2}')
     if ($text.Value -notmatch $pattern) {
         Write-Warning "  branding var '$name' not found in CMakeLists.txt - skipped"
         return
