@@ -91,9 +91,13 @@ jobs:
       - name: Restore prepared Libraries cache
         uses: actions/cache/restore@v4
         with:
-          path: ${{ env.root }}\Libraries
-          # Unique per-run key so a failed run still persists its progress;
-          # restore-keys grabs the most recent existing entry by prefix.
+          # Both trees are needed at configure time: Libraries (Qt/ffmpeg/...) and
+          # ThirdParty (python venv, jom, msys64, gyp, NuGet, rust). The prepare
+          # stamp lives inside Libraries, so a restored Libraries makes
+          # build-windows.ps1 skip prepare - only safe if ThirdParty is restored too.
+          path: |
+            ${{ env.root }}\Libraries
+            ${{ env.root }}\ThirdParty
           key: ${{ runner.os }}-mologram-lib-v1-${{ github.run_id }}
           restore-keys: |
             ${{ runner.os }}-mologram-lib-v1-
@@ -231,6 +235,24 @@ jobs:
           Write-Host "patched run_cmake.py: CMake warnings now non-fatal"
           Select-String -Path $f -Pattern 'Wno-error' | ForEach-Object { "  line $($_.LineNumber): $($_.Line.Trim())" }
 
+      - name: Force prepare if ThirdParty python venv is missing
+        shell: pwsh
+        run: |
+          # build-windows.ps1 skips prepare when the restored Libraries stamp matches.
+          # That is only safe if ThirdParty (python venv et al.) was restored too. If
+          # the venv is absent, delete the stamp so prepare re-runs: it recreates
+          # ThirdParty and skips the already-cached Libraries stages via cache_keys.
+          $root = $env:root
+          $py = Join-Path $root 'ThirdParty\python\Scripts\python.exe'
+          $stamp = Join-Path $root 'Libraries\win64\owpengram-prepare.stamp'
+          if (Test-Path $py) {
+            Write-Host "ThirdParty python venv present - prepare may be skipped."
+          } else {
+            Write-Host "ThirdParty python venv MISSING - forcing prepare by clearing the stamp."
+            if (Test-Path $stamp) { Remove-Item -Force $stamp; Write-Host "stamp cleared" }
+            else { Write-Host "no stamp present - prepare will run" }
+          }
+
       - name: Build (submodules -> prepare -> configure -> msbuild)
         shell: pwsh
         run: |
@@ -276,7 +298,9 @@ jobs:
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
-          path: ${{ env.root }}\Libraries
+          path: |
+            ${{ env.root }}\Libraries
+            ${{ env.root }}\ThirdParty
           key: ${{ runner.os }}-mologram-lib-v1-${{ github.run_id }}
 
       - name: Normalize output names to MoloGram
