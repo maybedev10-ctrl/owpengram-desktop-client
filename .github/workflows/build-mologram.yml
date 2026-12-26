@@ -125,36 +125,52 @@ jobs:
           if ($LASTEXITCODE -ne 0) { choco install innosetup -y --no-progress }
           $env:Path = [System.Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [System.Environment]::GetEnvironmentVariable('Path','User')
 
-      - name: Instrument prepare.py OpenSSL stage (reveal real perl/PATH)
+      - name: Force a 64-bit perl for OpenSSL Configure (MSYS2 perl is broken)
         shell: pwsh
         run: |
+          # Root cause: prepare.py puts ThirdParty\msys64\ucrt64\bin first on PATH,
+          # so OpenSSL's Configure runs under MSYS2 ucrt64 perl 5.44, which is built
+          # with use64bitall='undef'. OpenSSL 3.5 dies silently under it, and
+          # prepare.py collapses any non-zero return code to 1. Strawberry perl on
+          # the runner (5.42, 64-bit) configures OpenSSL fine.
+          $candidates = @()
+          $strawberry = 'C:\Strawberry\perl\bin\perl.exe'
+          if (Test-Path $strawberry) { $candidates += $strawberry }
+          $onPath = & where.exe perl 2>$null
+          foreach ($p in $onPath) {
+            if ($p -and $p -notmatch 'msys64' -and (Test-Path $p)) { $candidates += $p }
+          }
+          $good = $null
+          foreach ($c in $candidates) {
+            $v = & $c -V:version 2>$null
+            $bits = & $c -V:use64bitall 2>$null
+            Write-Host "candidate $c -> $v / $bits"
+            if ($LASTEXITCODE -eq 0 -and "$v".Trim()) { $good = $c; break }
+          }
+          if (-not $good) { throw "no usable 64-bit perl found (candidates: $($candidates -join ', '))" }
+          Write-Host "Selected perl: $good"
+          "PREP_PERL=$good" | Out-File -Append -FilePath $env:GITHUB_ENV -Encoding utf8
+
           $f = Join-Path $env:repo 'Telegram\build\prepare\prepare.py'
           if (-not (Test-Path $f)) { throw "prepare.py not found: $f" }
           $t = [System.IO.File]::ReadAllText($f)
-          $diag = "    echo PREPDIAG_PATH=%PATH%`n" +
-                  "    echo PREPDIAG_WHERE_PERL`n" +
-                  "    where perl`n" +
-                  "    echo PREPDIAG_PERL_VERSION`n" +
-                  "    perl -V:version`n" +
-                  "    echo PREPDIAG_PERL_OSNAME`n" +
-                  "    perl -V:osname`n" +
-                  "    echo PREPDIAG_PERL_CONFIGURE_ARGS`n" +
-                  "    perl -V:use64bitall`n"
           $n = 0
           foreach ($needle in @(
               '    perl Configure no-shared no-tests debug-VC-WIN64A /FS',
               '    perl Configure no-shared no-tests VC-WIN64A /FS')) {
             if ($t.Contains($needle)) {
-              $t = $t.Replace($needle, $diag + $needle)
+              # prepare.py rewrites $VAR to %VAR% for the generated command.bat,
+              # so $PREP_PERL expands from the job environment at build time.
+              $t = $t.Replace($needle, $needle.Replace('perl Configure', '$PREP_PERL Configure'))
               $n++
             } else {
-              Write-Host "WARN needle not found: $($needle.Trim())"
+              Write-Host "WARN needle absent (already patched?): $($needle.Trim())"
             }
           }
           if ($n -eq 0) { throw 'no openssl Configure needle patched' }
           [System.IO.File]::WriteAllText($f, $t, (New-Object System.Text.UTF8Encoding $false))
-          Write-Host "patched $n Configure site(s) in prepare.py"
-          Select-String -Path $f -Pattern 'PREPDIAG' | ForEach-Object { "  line $($_.LineNumber): $($_.Line.Trim())" }
+          Write-Host "patched $n Configure site(s) to use `$PREP_PERL"
+          Select-String -Path $f -Pattern 'PREP_PERL' | ForEach-Object { "  line $($_.LineNumber): $($_.Line.Trim())" }
 
       - name: Build (submodules -> prepare -> configure -> msbuild)
         shell: pwsh
@@ -198,11 +214,12 @@ jobs:
         shell: pwsh
         run: |
           $repo = $env:repo
-          $libs = Join-Path (Split-Path $repo) 'Libraries\win64'
+          $root = $env:root
+          $libs = Join-Path $root 'Libraries\win64'
           $ossl = Join-Path $libs 'openssl3'
-          $ucrt = Join-Path $repo 'ThirdParty\msys64\ucrt64\bin'
-          $usrb = Join-Path $repo 'ThirdParty\msys64\usr\bin'
-          $jomDir = Join-Path $repo 'ThirdParty\jom'
+          $ucrt = Join-Path $root 'ThirdParty\msys64\ucrt64\bin'
+          $usrb = Join-Path $root 'ThirdParty\msys64\usr\bin'
+          $jomDir = Join-Path $root 'ThirdParty\jom'
 
           $vcCandidates = @()
           foreach ($r in @($env:ProgramFiles, ${env:ProgramFiles(x86)})) {
