@@ -162,6 +162,65 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
+      - name: Diagnose OpenSSL configure in isolation (real exit code)
+        if: failure()
+        shell: pwsh
+        run: |
+          $repo = $env:repo
+          $libs = Join-Path (Split-Path $repo) 'Libraries\win64'
+          $ossl = Join-Path $libs 'openssl3'
+          $msysBin = Join-Path $repo 'ThirdParty\msys64\ucrt64\bin'
+          $jomDir  = Join-Path $repo 'ThirdParty\jom'
+
+          $vcCandidates = @()
+          foreach ($r in @($env:ProgramFiles, ${env:ProgramFiles(x86)})) {
+            if (-not $r -or -not (Test-Path $r)) { continue }
+            $vsRoot = Join-Path $r 'Microsoft Visual Studio'
+            if (-not (Test-Path $vsRoot)) { continue }
+            $vcCandidates += (Get-ChildItem -Path $vsRoot -Filter 'vcvars64.bat' -Recurse -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -match '\\VC\\Auxiliary\\Build\\vcvars64\.bat$' } |
+              ForEach-Object { $_.FullName })
+          }
+          $vcvars = ($vcCandidates | Where-Object { $_ -match '\\2022\\' } | Select-Object -First 1)
+          if (-not $vcvars) { $vcvars = $vcCandidates | Sort-Object -Descending | Select-Object -First 1 }
+          Write-Host "vcvars: $vcvars"
+          Write-Host "openssl dir: $ossl (exists=$(Test-Path $ossl))"
+          Write-Host "msys bin: $msysBin (exists=$(Test-Path $msysBin))"
+          if (-not (Test-Path $ossl)) { Write-Host 'openssl3 source missing - cannot isolate.'; exit 0 }
+
+          $bat = Join-Path $env:RUNNER_TEMP 'ossl-diag.bat'
+          $lines = @(
+            '@echo off',
+            'setlocal enableextensions',
+            "call `"$vcvars`" >nul 2>&1",
+            "echo VCVARS_EXIT=`%errorlevel`%",
+            "set `"PATH=$msysBin;$jomDir;`%PATH`"`",
+            "echo --- perl -V:version ---",
+            'perl -V:version',
+            "echo PERLV_EXIT=`%errorlevel`%",
+            "echo --- nasm ---",
+            'nasm -v',
+            "echo NASM_EXIT=`%errorlevel`%",
+            "echo --- nmake ---",
+            'where nmake',
+            "echo NMAKE_EXIT=`%errorlevel`%",
+            "echo --- cl ---",
+            'cl 2>&1 | findstr /C:"Version"',
+            "echo CL_EXIT=`%errorlevel`%",
+            "cd /d `"$ossl`"",
+            "echo CD_EXIT=`%errorlevel`%",
+            "echo --- Configure files ---",
+            'dir /b Configure util\perl\OpenSSL\config.pm util\perl\template.pm 2>&1',
+            "echo --- RUN perl Configure (capture raw exit) ---",
+            'perl Configure no-shared no-tests debug-VC-WIN64A /FS 2>&1',
+            "echo CONFIGURE_EXIT=`%errorlevel`%",
+            "echo --- retry with --debug ---",
+            'perl Configure --debug no-shared no-tests debug-VC-WIN64A /FS 2>&1',
+            "echo CONFIGURE_DEBUG_EXIT=`%errorlevel`%"
+          )
+          Set-Content -Path $bat -Value $lines -Encoding ASCII
+          cmd.exe /c "`"$bat`""
+
       - name: Normalize output names to MoloGram
         id: exe
         shell: pwsh
