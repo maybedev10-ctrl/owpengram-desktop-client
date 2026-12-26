@@ -125,6 +125,37 @@ jobs:
           if ($LASTEXITCODE -ne 0) { choco install innosetup -y --no-progress }
           $env:Path = [System.Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [System.Environment]::GetEnvironmentVariable('Path','User')
 
+      - name: Instrument prepare.py OpenSSL stage (reveal real perl/PATH)
+        shell: pwsh
+        run: |
+          $f = Join-Path $env:repo 'Telegram\build\prepare\prepare.py'
+          if (-not (Test-Path $f)) { throw "prepare.py not found: $f" }
+          $t = [System.IO.File]::ReadAllText($f)
+          $diag = "    echo PREPDIAG_PATH=%PATH%`n" +
+                  "    echo PREPDIAG_WHERE_PERL`n" +
+                  "    where perl`n" +
+                  "    echo PREPDIAG_PERL_VERSION`n" +
+                  "    perl -V:version`n" +
+                  "    echo PREPDIAG_PERL_OSNAME`n" +
+                  "    perl -V:osname`n" +
+                  "    echo PREPDIAG_PERL_CONFIGURE_ARGS`n" +
+                  "    perl -V:use64bitall`n"
+          $n = 0
+          foreach ($needle in @(
+              '    perl Configure no-shared no-tests debug-VC-WIN64A /FS',
+              '    perl Configure no-shared no-tests VC-WIN64A /FS')) {
+            if ($t.Contains($needle)) {
+              $t = $t.Replace($needle, $diag + $needle)
+              $n++
+            } else {
+              Write-Host "WARN needle not found: $($needle.Trim())"
+            }
+          }
+          if ($n -eq 0) { throw 'no openssl Configure needle patched' }
+          [System.IO.File]::WriteAllText($f, $t, (New-Object System.Text.UTF8Encoding $false))
+          Write-Host "patched $n Configure site(s) in prepare.py"
+          Select-String -Path $f -Pattern 'PREPDIAG' | ForEach-Object { "  line $($_.LineNumber): $($_.Line.Trim())" }
+
       - name: Build (submodules -> prepare -> configure -> msbuild)
         shell: pwsh
         run: |
