@@ -1,0 +1,191 @@
+name: Build MoloGram (Windows x64)
+
+# Rebuild of the OwpenGram-based desktop client, rebranded to MoloGram and
+# pointed at our own gramsrv/telesrv server. Runs entirely on GitHub Actions,
+# so it needs no local Visual Studio and no ~40 GB of disk on this PC.
+
+on:
+  workflow_dispatch:
+    inputs:
+      configuration:
+        description: 'Build configuration'
+        type: choice
+        required: true
+        default: 'Release'
+        options: ['Release', 'Debug']
+      release_number:
+        description: 'Self-update release number (N or N.M). 0 = local build, no auto-update.'
+        type: string
+        required: false
+        default: '0'
+      server_host:
+        description: 'Default server host baked into the client (empty = runtime only).'
+        type: string
+        required: false
+        default: '127.0.0.1'
+      server_port:
+        description: 'Default server MTProto port baked into the client.'
+        type: string
+        required: false
+        default: '2398'
+      make_installer:
+        description: 'Also pack MoloGram-setup-x64.exe (needs Inno Setup).'
+        type: boolean
+        required: false
+        default: true
+      upload_release:
+        description: 'Publish results as a GitHub Release.'
+        type: boolean
+        required: false
+        default: true
+
+concurrency:
+  group: mologram-win-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-2025
+    env:
+      BRAND: MoloGram
+      BRAND_APP: MoloGram Desktop
+      BRAND_PKG: MologramDesktop
+      BRAND_COMPANY: MoloGram
+      BRAND_BUNDLE: org.mologram.desktop
+    steps:
+      - name: Pick build root (largest free drive)
+        id: root
+        shell: pwsh
+        run: |
+          $c = Get-PSDrive C
+          $free = $c.Free; $best = 'C'
+          $d = Get-PSDrive D -ErrorAction SilentlyContinue
+          if ($d -and $d.Free -gt $free) { $free = $d.Free; $best = 'D' }
+          $root = "${best}:\MoloBuild"
+          New-Item -ItemType Directory -Force -Path $root | Out-Null
+          "root=$root" | Out-File -Append -FilePath $env:GITHUB_ENV -Encoding utf8
+          Write-Host "Build root: $root (free $([math]::Round($free/1GB,1)) GB)"
+
+      - name: Set up Python 3.10
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: Clone fork (repo code, no submodules yet)
+        shell: pwsh
+        run: |
+          $dest = Join-Path $env:root 'mologram'
+          if (Test-Path $dest) { Remove-Item -Recurse -Force $dest }
+          $url = "https://github.com/${{ github.repository }}.git"
+          git clone --depth 1 --branch "${{ github.ref_name }}" $url $dest
+          if ($LASTEXITCODE -ne 0) { throw "clone failed ($LASTEXITCODE)" }
+          "repo=$dest" | Out-File -Append -FilePath $env:GITHUB_ENV -Encoding utf8
+
+      - name: Restore prepared Libraries cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.root }}\Libraries
+          key: ${{ runner.os }}-mologram-lib-${{ hashFiles(format('{0}/mologram/Telegram/build/prepare/prepare.py', env.root)) }}-${{ hashFiles(format('{0}/mologram/Telegram/build/qt_version.py', env.root)) }}
+          restore-keys: |
+            ${{ runner.os }}-mologram-lib-
+
+      - name: Apply MoloGram branding
+        shell: pwsh
+        run: |
+          & "${env:repo}\tools\mologram-branding.ps1" `
+            -RepoRoot "${env:repo}" `
+            -AppName "${env:BRAND_APP}" `
+            -ShortName "${env:BRAND}" `
+            -PackageName "${env:BRAND_PKG}" `
+            -CompanyName "${env:BRAND_COMPANY}" `
+            -BundleId "${env:BRAND_BUNDLE}"
+
+      - name: Write API credentials (from secrets, else build script test defaults)
+        shell: pwsh
+        run: |
+          $id = '${{ secrets.MOLOGRAM_API_ID }}'
+          $hash = '${{ secrets.MOLOGRAM_API_HASH }}'
+          if (-not $id -or -not $hash) {
+            Write-Host 'MOLOGRAM_API_ID/HASH not set - build-windows.ps1 will use TEST credentials.'
+            exit 0
+          }
+          $path = Join-Path $env:repo 'api_credentials.local.ps1'
+          $content = "`$TDESKTOP_API_ID = '$id'`n`$TDESKTOP_API_HASH = '$hash'`n"
+          [System.IO.File]::WriteAllText($path, $content, (New-Object System.Text.UTF8Encoding $false))
+          Write-Host "Wrote api_credentials.local.ps1 (id $id)."
+
+      - name: Install Inno Setup (installer only)
+        if: ${{ inputs.make_installer }}
+        shell: pwsh
+        run: |
+          winget install -e --id JRSoftware.InnoSetup --silent --accept-package-agreements --accept-source-agreements
+          if ($LASTEXITCODE -ne 0) { choco install innosetup -y --no-progress }
+          $env:Path = [System.Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [System.Environment]::GetEnvironmentVariable('Path','User')
+
+      - name: Build (submodules -> prepare -> configure -> msbuild)
+        shell: pwsh
+        run: |
+          $env:OWPENGRAM_BUILD = '${{ inputs.release_number }}'
+          $params = @{
+            Configuration = '${{ inputs.configuration }}'
+            NoMonitor     = $true
+          }
+          $host_ = '${{ inputs.server_host }}'
+          $port  = [int]'${{ inputs.server_port }}'
+          if ($host_ -and $port -gt 0) { $params.ServerHost = $host_; $params.ServerPort = $port }
+          if ('${{ inputs.make_installer }}' -eq 'False') { $params.NoInstaller = $true }
+          Write-Host "OWPENGRAM_BUILD=$env:OWPENGRAM_BUILD ; params: $($params | ConvertTo-Json -Compress)"
+          & "${env:repo}\scripts\build-windows.ps1" @params
+          if ($LASTEXITCODE -ne 0) { throw "build-windows.ps1 exited $LASTEXITCODE" }
+
+      - name: Normalize output names to MoloGram
+        id: exe
+        shell: pwsh
+        run: |
+          $cfg = '${{ inputs.configuration }}'
+          $out = Join-Path $env:repo "out\$cfg"
+          Get-ChildItem $out -Filter *.exe | ForEach-Object { Write-Host ("found: " + $_.Name + " (" + $_.Length + ")") }
+          $exe = Get-ChildItem $out -Filter *.exe |
+                 Where-Object { $_.Name -notmatch 'setup' } |
+                 Sort-Object Length -Descending | Select-Object -First 1
+          if (-not $exe) { throw "no client exe in $out" }
+          $final = Join-Path $out 'MoloGram.exe'
+          if ($exe.FullName -ne $final) { Copy-Item -Force $exe.FullName $final }
+          $setup = Get-ChildItem $out -Filter '*setup*.exe' | Select-Object -First 1
+          "exe=$final" | Out-File -Append -FilePath $env:GITHUB_OUTPUT -Encoding utf8
+          if ($setup) { "setup=$($setup.FullName)" | Out-File -Append -FilePath $env:GITHUB_OUTPUT -Encoding utf8 }
+
+      - name: Upload portable artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MoloGram-${{ inputs.configuration }}-x64
+          path: ${{ steps.exe.outputs.exe }}
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload installer artifact
+        if: ${{ inputs.make_installer && steps.exe.outputs.setup }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: MoloGram-setup-${{ inputs.configuration }}-x64
+          path: ${{ steps.exe.outputs.setup }}
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: ${{ inputs.upload_release }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $rel = '${{ inputs.release_number }}'
+          $sha = '${{ github.sha }}'.Substring(0,7)
+          $date = Get-Date -Format 'yyyyMMdd'
+          if ($rel -and $rel -ne '0') { $tag = "mologram-O$rel" } else { $tag = "mologram-$sha-$date" }
+          $assets = @("${{ steps.exe.outputs.exe }}")
+          if ('${{ steps.exe.outputs.setup }}') { $assets += '${{ steps.exe.outputs.setup }}' }
+          $title = "MoloGram $rel ($date) [$env:BRAND]"
+          gh release create $tag --title $title --notes "Auto-built MoloGram desktop client ($env:BRAND_COMPANY). Server default: ${{ inputs.server_host }}:${{ inputs.server_port }}. Config: ${{ inputs.configuration }}." --target '${{ github.sha }}' --assets ($assets -join ',')
