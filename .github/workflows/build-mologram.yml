@@ -125,14 +125,18 @@ jobs:
           if ($LASTEXITCODE -ne 0) { choco install innosetup -y --no-progress }
           $env:Path = [System.Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [System.Environment]::GetEnvironmentVariable('Path','User')
 
-      - name: Force a 64-bit perl for OpenSSL Configure (MSYS2 perl is broken)
+      - name: Patch prepare.py for the runner (64-bit perl + robust jom extract)
         shell: pwsh
         run: |
-          # Root cause: prepare.py puts ThirdParty\msys64\ucrt64\bin first on PATH,
-          # so OpenSSL's Configure runs under MSYS2 ucrt64 perl 5.44, which is built
-          # with use64bitall='undef'. OpenSSL 3.5 dies silently under it, and
-          # prepare.py collapses any non-zero return code to 1. Strawberry perl on
-          # the runner (5.42, 64-bit) configures OpenSSL fine.
+          # Two runner-specific bugs, both in Telegram/build/prepare/prepare.py:
+          #  1) OpenSSL Configure runs under MSYS2 ucrt64 perl 5.44 (use64bitall=undef)
+          #     and dies silently; prepare.py collapses the exit code to 1. Force the
+          #     64-bit Strawberry perl that configures OpenSSL fine.
+          #  2) The jom stage uses Windows-PowerShell-5.1 Expand-Archive, whose internal
+          #     [ZipFile]::ExtractToDirectory 3-arg overload does not exist on the
+          #     runner's .NET Framework, so jom.exe is never produced. Replace it with
+          #     bsdtar (System32\tar.exe) and guarantee ThirdParty\jom\jom.exe layout
+          #     regardless of whether the zip is flat or has an internal jom/ folder.
           $candidates = @()
           $strawberry = 'C:\Strawberry\perl\bin\perl.exe'
           if (Test-Path $strawberry) { $candidates += $strawberry }
@@ -159,18 +163,27 @@ jobs:
               '    perl Configure no-shared no-tests debug-VC-WIN64A /FS',
               '    perl Configure no-shared no-tests VC-WIN64A /FS')) {
             if ($t.Contains($needle)) {
-              # prepare.py rewrites $VAR to %VAR% for the generated command.bat,
-              # so $PREP_PERL expands from the job environment at build time.
               $t = $t.Replace($needle, $needle.Replace('perl Configure', '$PREP_PERL Configure'))
               $n++
             } else {
-              Write-Host "WARN needle absent (already patched?): $($needle.Trim())"
+              Write-Host "WARN perl needle absent (already patched?): $($needle.Trim())"
             }
           }
           if ($n -eq 0) { throw 'no openssl Configure needle patched' }
+
+          $jomNeedle = '    powershell -Command "Expand-Archive ./jom.zip"'
+          if (-not $t.Contains($jomNeedle)) { throw 'jom Expand-Archive needle not found' }
+          $jomFix = @(
+            '    tar -xf jom.zip',
+            '    if not exist jom mkdir jom',
+            '    if exist jom.exe move jom.exe jom\\jom.exe'
+          ) -join "`n"
+          $t = $t.Replace($jomNeedle, $jomFix)
+          Write-Host "patched jom extraction -> tar + guaranteed jom\jom.exe"
+
           [System.IO.File]::WriteAllText($f, $t, (New-Object System.Text.UTF8Encoding $false))
           Write-Host "patched $n Configure site(s) to use `$PREP_PERL"
-          Select-String -Path $f -Pattern 'PREP_PERL' | ForEach-Object { "  line $($_.LineNumber): $($_.Line.Trim())" }
+          Select-String -Path $f -Pattern 'PREP_PERL|tar -xf jom.zip|mkdir jom|move jom.exe' | ForEach-Object { "  line $($_.LineNumber): $($_.Line.Trim())" }
 
       - name: Build (submodules -> prepare -> configure -> msbuild)
         shell: pwsh
