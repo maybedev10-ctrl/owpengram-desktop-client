@@ -204,6 +204,33 @@ jobs:
           Write-Host "patched $n Configure site(s) to use `$PREP_PERL"
           Select-String -Path $f -Pattern 'PREP_PERL|tar -xf jom.zip|mkdir jom|move jom.exe|pwsh -Command "if \(\(Get-FileHash' | ForEach-Object { "  line $($_.LineNumber): $($_.Line.Trim())" }
 
+      - name: Init cmake submodule and make CMake warnings non-fatal
+        shell: pwsh
+        run: |
+          # run_cmake.py hard-codes '-Werror=dev -Werror=deprecated --warn-uninitialized'
+          # AFTER all -D args, so they cannot be overridden from configure.bat. On the
+          # runner's CMake 4.x this turns pre-existing fork issues (e.g. CMP0156 OLD in
+          # lib_crl) into fatal errors. Init just the cmake submodule early and relax
+          # the flags by appending -Wno-error overrides that win by ordering.
+          $repo = $env:repo
+          Push-Location $repo
+          try {
+            & git submodule sync -- cmake 2>&1 | ForEach-Object { Write-Host $_ }
+            & git submodule update --init --depth 1 cmake 2>&1 | ForEach-Object { Write-Host $_ }
+            if ($LASTEXITCODE -ne 0) { throw "submodule init cmake failed ($LASTEXITCODE)" }
+          } finally { Pop-Location }
+
+          $f = Join-Path $repo 'cmake\run_cmake.py'
+          if (-not (Test-Path $f)) { throw "run_cmake.py not found at $f" }
+          $t = [System.IO.File]::ReadAllText($f)
+          $needle = "cmake.extend(['-Werror=dev', '-Werror=deprecated', '--warn-uninitialized', '..' if not buildType else '../..'])"
+          if (-not $t.Contains($needle)) { throw 'run_cmake.py extend needle not found' }
+          $fixed = "cmake.extend(['-Werror=dev', '-Werror=deprecated', '--warn-uninitialized', '-Wno-error=dev', '-Wno-error=deprecated', '-Wno-error=author', '..' if not buildType else '../..'])"
+          $t = $t.Replace($needle, $fixed)
+          [System.IO.File]::WriteAllText($f, $t, (New-Object System.Text.UTF8Encoding $false))
+          Write-Host "patched run_cmake.py: CMake warnings now non-fatal"
+          Select-String -Path $f -Pattern 'Wno-error' | ForEach-Object { "  line $($_.LineNumber): $($_.Line.Trim())" }
+
       - name: Build (submodules -> prepare -> configure -> msbuild)
         shell: pwsh
         run: |
