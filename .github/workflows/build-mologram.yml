@@ -55,6 +55,10 @@ jobs:
       BRAND_PKG: MologramDesktop
       BRAND_COMPANY: MoloGram
       BRAND_BUNDLE: org.mologram.desktop
+      # breakpad's dump_syms needs the ATL component, which the Windows runner
+      # image does not ship. Upstream prepare.py marks it "not used by Telegram",
+      # and neither atlbase nor atlmfc appears anywhere in this fork's sources.
+      SKIP_DUMPSYMS: '1'
     steps:
       - name: Pick build root (largest free drive)
         id: root
@@ -85,11 +89,14 @@ jobs:
           "repo=$dest" | Out-File -Append -FilePath $env:GITHUB_ENV -Encoding utf8
 
       - name: Restore prepared Libraries cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: ${{ env.root }}\Libraries
-          key: ${{ runner.os }}-mologram-lib-${{ hashFiles(format('{0}/mologram/Telegram/build/prepare/prepare.py', env.root)) }}-${{ hashFiles(format('{0}/mologram/Telegram/build/qt_version.py', env.root)) }}
+          # Unique per-run key so a failed run still persists its progress;
+          # restore-keys grabs the most recent existing entry by prefix.
+          key: ${{ runner.os }}-mologram-lib-v1-${{ github.run_id }}
           restore-keys: |
+            ${{ runner.os }}-mologram-lib-v1-
             ${{ runner.os }}-mologram-lib-
 
       - name: Apply MoloGram branding
@@ -234,93 +241,16 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
-      - name: Diagnose OpenSSL configure in isolation (real exit code)
-        if: failure()
-        shell: pwsh
-        run: |
-          $repo = $env:repo
-          $root = $env:root
-          $libs = Join-Path $root 'Libraries\win64'
-          $ossl = Join-Path $libs 'openssl3'
-          $ucrt = Join-Path $root 'ThirdParty\msys64\ucrt64\bin'
-          $usrb = Join-Path $root 'ThirdParty\msys64\usr\bin'
-          $jomDir = Join-Path $root 'ThirdParty\jom'
-
-          $vcCandidates = @()
-          foreach ($r in @($env:ProgramFiles, ${env:ProgramFiles(x86)})) {
-            if (-not $r) { continue }
-            $vsRoot = Join-Path $r 'Microsoft Visual Studio'
-            if (-not (Test-Path $vsRoot)) { continue }
-            $vcCandidates += (Get-ChildItem -Path $vsRoot -Filter 'vcvars64.bat' -Recurse -ErrorAction SilentlyContinue |
-              Where-Object { $_.FullName -match '\\VC\\Auxiliary\\Build\\vcvars64\.bat$' } |
-              ForEach-Object { $_.FullName })
-          }
-          $vcvars = $vcCandidates | Where-Object { $_ -match '\\2022\\' } | Select-Object -First 1
-          if (-not $vcvars) { $vcvars = $vcCandidates | Sort-Object -Descending | Select-Object -First 1 }
-
-          Write-Host "vcvars: $vcvars"
-          Write-Host "openssl3: $ossl exists=$(Test-Path $ossl)"
-          Write-Host "ucrt64bin: $ucrt exists=$(Test-Path $ucrt)"
-          Write-Host "perl.exe in ucrt64: $(Test-Path (Join-Path $ucrt 'perl.exe'))"
-          Write-Host "msys-2.0.dll in usr/bin: $(Test-Path (Join-Path $usrb 'msys-2.0.dll'))"
-
-          if (-not (Test-Path $ossl)) { Write-Host 'openssl3 source missing - nothing to isolate.'; exit 0 }
-
-          $tpl = @'
-          @echo off
-          setlocal enableextensions
-          call "__VCVARS__" >nul 2>&1
-          echo VCVARS_EXIT={0}
-          set "PATH=__UCRT__;__JOM__;{1}%PATH%"
-          echo === where perl ===
-          where perl
-          echo === perl smoke test ===
-          perl -e "print qq(perl-ok\n)"
-          echo PERL_SMOKE_EXIT={0}
-          perl -V:version
-          echo PERL_VERSION_EXIT={0}
-          perl -V:osname
-          echo PERL_OSNAME_EXIT={0}
-          echo === nasm ===
-          nasm -v
-          echo NASM_EXIT={0}
-          echo === nmake ===
-          where nmake
-          echo NMAKE_EXIT={0}
-          echo === cl ===
-          cl 2>&1 | findstr /C:"Version"
-          echo CL_EXIT={0}
-          cd /d "__OSSL__"
-          echo CD_EXIT={0}
-          echo === Configure present ===
-          dir /b Configure
-          echo === A: Configure WITHOUT /FS ===
-          perl Configure no-shared no-tests debug-VC-WIN64A 2>&1
-          echo CFG_A_EXIT={0}
-          echo === B: Configure WITH /FS ===
-          perl Configure no-shared no-tests debug-VC-WIN64A /FS 2>&1
-          echo CFG_B_EXIT={0}
-          echo === C: WITH /FS and msys usr/bin on PATH ===
-          set "PATH=__UCRT__;__USRB__;__JOM__;{1}%PATH%"
-          perl Configure no-shared no-tests debug-VC-WIN64A /FS 2>&1
-          echo CFG_C_EXIT={0}
-          echo === cleanup: drop dirtied openssl3 source so next clone is clean ===
-          cd ..
-          rmdir /Q /S openssl3
-          echo CLEANUP_EXIT={0}
-          exit /b 0
-          '@
-          $bat = $tpl -replace '\{0\}', '%errorlevel%' -replace '\{1\}', ''
-          $bat = $bat.Replace('__VCVARS__', $vcvars).Replace('__UCRT__', $ucrt)
-          $bat = $bat.Replace('__USRB__', $usrb).Replace('__JOM__', $jomDir).Replace('__OSSL__', $ossl)
-          $batFile = Join-Path $env:RUNNER_TEMP 'ossl-diag.bat'
-          Set-Content -Path $batFile -Value $bat -Encoding ASCII
-          Write-Host '--- generated diagnostic batch ---'
-          Get-Content $batFile | ForEach-Object { Write-Host $_ }
-          Write-Host '--- running it ---'
-          cmd.exe /c "`"$batFile`""
-          Write-Host "diag runner exit: $LASTEXITCODE"
-          exit 0
+      - name: Save prepared Libraries cache (even on failure)
+        if: always()
+        # Libraries can exceed the 10 GB per-repo cache quota once Qt is built.
+        # A save failure must never abort the job after a successful build,
+        # otherwise the 3-hour artifact would be lost.
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.root }}\Libraries
+          key: ${{ runner.os }}-mologram-lib-v1-${{ github.run_id }}
 
       - name: Normalize output names to MoloGram
         id: exe
