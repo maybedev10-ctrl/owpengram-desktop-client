@@ -169,57 +169,85 @@ jobs:
           $repo = $env:repo
           $libs = Join-Path (Split-Path $repo) 'Libraries\win64'
           $ossl = Join-Path $libs 'openssl3'
-          $msysBin = Join-Path $repo 'ThirdParty\msys64\ucrt64\bin'
-          $jomDir  = Join-Path $repo 'ThirdParty\jom'
+          $ucrt = Join-Path $repo 'ThirdParty\msys64\ucrt64\bin'
+          $usrb = Join-Path $repo 'ThirdParty\msys64\usr\bin'
+          $jomDir = Join-Path $repo 'ThirdParty\jom'
 
           $vcCandidates = @()
           foreach ($r in @($env:ProgramFiles, ${env:ProgramFiles(x86)})) {
-            if (-not $r -or -not (Test-Path $r)) { continue }
+            if (-not $r) { continue }
             $vsRoot = Join-Path $r 'Microsoft Visual Studio'
             if (-not (Test-Path $vsRoot)) { continue }
             $vcCandidates += (Get-ChildItem -Path $vsRoot -Filter 'vcvars64.bat' -Recurse -ErrorAction SilentlyContinue |
               Where-Object { $_.FullName -match '\\VC\\Auxiliary\\Build\\vcvars64\.bat$' } |
               ForEach-Object { $_.FullName })
           }
-          $vcvars = ($vcCandidates | Where-Object { $_ -match '\\2022\\' } | Select-Object -First 1)
+          $vcvars = $vcCandidates | Where-Object { $_ -match '\\2022\\' } | Select-Object -First 1
           if (-not $vcvars) { $vcvars = $vcCandidates | Sort-Object -Descending | Select-Object -First 1 }
-          Write-Host "vcvars: $vcvars"
-          Write-Host "openssl dir: $ossl (exists=$(Test-Path $ossl))"
-          Write-Host "msys bin: $msysBin (exists=$(Test-Path $msysBin))"
-          if (-not (Test-Path $ossl)) { Write-Host 'openssl3 source missing - cannot isolate.'; exit 0 }
 
-          $bat = Join-Path $env:RUNNER_TEMP 'ossl-diag.bat'
-          $lines = @(
-            '@echo off',
-            'setlocal enableextensions',
-            "call `"$vcvars`" >nul 2>&1",
-            "echo VCVARS_EXIT=`%errorlevel`%",
-            "set `"PATH=$msysBin;$jomDir;`%PATH`"`",
-            "echo --- perl -V:version ---",
-            'perl -V:version',
-            "echo PERLV_EXIT=`%errorlevel`%",
-            "echo --- nasm ---",
-            'nasm -v',
-            "echo NASM_EXIT=`%errorlevel`%",
-            "echo --- nmake ---",
-            'where nmake',
-            "echo NMAKE_EXIT=`%errorlevel`%",
-            "echo --- cl ---",
-            'cl 2>&1 | findstr /C:"Version"',
-            "echo CL_EXIT=`%errorlevel`%",
-            "cd /d `"$ossl`"",
-            "echo CD_EXIT=`%errorlevel`%",
-            "echo --- Configure files ---",
-            'dir /b Configure util\perl\OpenSSL\config.pm util\perl\template.pm 2>&1',
-            "echo --- RUN perl Configure (capture raw exit) ---",
-            'perl Configure no-shared no-tests debug-VC-WIN64A /FS 2>&1',
-            "echo CONFIGURE_EXIT=`%errorlevel`%",
-            "echo --- retry with --debug ---",
-            'perl Configure --debug no-shared no-tests debug-VC-WIN64A /FS 2>&1',
-            "echo CONFIGURE_DEBUG_EXIT=`%errorlevel`%"
-          )
-          Set-Content -Path $bat -Value $lines -Encoding ASCII
-          cmd.exe /c "`"$bat`""
+          Write-Host "vcvars: $vcvars"
+          Write-Host "openssl3: $ossl exists=$(Test-Path $ossl)"
+          Write-Host "ucrt64bin: $ucrt exists=$(Test-Path $ucrt)"
+          Write-Host "perl.exe in ucrt64: $(Test-Path (Join-Path $ucrt 'perl.exe'))"
+          Write-Host "msys-2.0.dll in usr/bin: $(Test-Path (Join-Path $usrb 'msys-2.0.dll'))"
+
+          if (-not (Test-Path $ossl)) { Write-Host 'openssl3 source missing - nothing to isolate.'; exit 0 }
+
+          $tpl = @'
+          @echo off
+          setlocal enableextensions
+          call "__VCVARS__" >nul 2>&1
+          echo VCVARS_EXIT={0}
+          set "PATH=__UCRT__;__JOM__;{1}%PATH%"
+          echo === where perl ===
+          where perl
+          echo === perl smoke test ===
+          perl -e "print qq(perl-ok\n)"
+          echo PERL_SMOKE_EXIT={0}
+          perl -V:version
+          echo PERL_VERSION_EXIT={0}
+          perl -V:osname
+          echo PERL_OSNAME_EXIT={0}
+          echo === nasm ===
+          nasm -v
+          echo NASM_EXIT={0}
+          echo === nmake ===
+          where nmake
+          echo NMAKE_EXIT={0}
+          echo === cl ===
+          cl 2>&1 | findstr /C:"Version"
+          echo CL_EXIT={0}
+          cd /d "__OSSL__"
+          echo CD_EXIT={0}
+          echo === Configure present ===
+          dir /b Configure
+          echo === A: Configure WITHOUT /FS ===
+          perl Configure no-shared no-tests debug-VC-WIN64A 2>&1
+          echo CFG_A_EXIT={0}
+          echo === B: Configure WITH /FS ===
+          perl Configure no-shared no-tests debug-VC-WIN64A /FS 2>&1
+          echo CFG_B_EXIT={0}
+          echo === C: WITH /FS and msys usr/bin on PATH ===
+          set "PATH=__UCRT__;__USRB__;__JOM__;{1}%PATH%"
+          perl Configure no-shared no-tests debug-VC-WIN64A /FS 2>&1
+          echo CFG_C_EXIT={0}
+          echo === cleanup: drop dirtied openssl3 source so next clone is clean ===
+          cd ..
+          rmdir /Q /S openssl3
+          echo CLEANUP_EXIT={0}
+          exit /b 0
+          '@
+          $bat = $tpl -replace '\{0\}', '%errorlevel%' -replace '\{1\}', ''
+          $bat = $bat.Replace('__VCVARS__', $vcvars).Replace('__UCRT__', $ucrt)
+          $bat = $bat.Replace('__USRB__', $usrb).Replace('__JOM__', $jomDir).Replace('__OSSL__', $ossl)
+          $batFile = Join-Path $env:RUNNER_TEMP 'ossl-diag.bat'
+          Set-Content -Path $batFile -Value $bat -Encoding ASCII
+          Write-Host '--- generated diagnostic batch ---'
+          Get-Content $batFile | ForEach-Object { Write-Host $_ }
+          Write-Host '--- running it ---'
+          cmd.exe /c "`"$batFile`""
+          Write-Host "diag runner exit: $LASTEXITCODE"
+          exit 0
 
       - name: Normalize output names to MoloGram
         id: exe
