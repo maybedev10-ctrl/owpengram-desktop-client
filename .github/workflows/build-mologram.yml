@@ -181,9 +181,21 @@ jobs:
           $t = $t.Replace($jomNeedle, $jomFix)
           Write-Host "patched jom extraction -> tar + guaranteed jom\jom.exe"
 
+          # 3) opus (and any other) SHA256 self-check uses Get-FileHash, which is
+          #    not resolvable under the runner's Windows PowerShell 5.1 in this
+          #    context. Route only the hash-check invocations to pwsh (PowerShell 7),
+          #    leaving the working iwr downloads on powershell untouched.
+          $hashNeedle = 'powershell -Command "if ((Get-FileHash'
+          if ($t.Contains($hashNeedle)) {
+            $t = $t.Replace($hashNeedle, 'pwsh -Command "if ((Get-FileHash')
+            Write-Host "patched Get-FileHash check(s) -> pwsh"
+          } else {
+            throw 'Get-FileHash check needle not found'
+          }
+
           [System.IO.File]::WriteAllText($f, $t, (New-Object System.Text.UTF8Encoding $false))
           Write-Host "patched $n Configure site(s) to use `$PREP_PERL"
-          Select-String -Path $f -Pattern 'PREP_PERL|tar -xf jom.zip|mkdir jom|move jom.exe' | ForEach-Object { "  line $($_.LineNumber): $($_.Line.Trim())" }
+          Select-String -Path $f -Pattern 'PREP_PERL|tar -xf jom.zip|mkdir jom|move jom.exe|pwsh -Command "if \(\(Get-FileHash' | ForEach-Object { "  line $($_.LineNumber): $($_.Line.Trim())" }
 
       - name: Build (submodules -> prepare -> configure -> msbuild)
         shell: pwsh
